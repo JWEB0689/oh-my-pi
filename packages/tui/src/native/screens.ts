@@ -20,6 +20,7 @@
  * the root of the key and event paths of what it holds, so handlers on it
  * keep working.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import type { TspFrame } from "@oh-my-pi/pi-wire";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent } from "../events";
@@ -184,6 +185,11 @@ export class NativeSurfaces {
 		this.#inline.redescribe(node);
 	}
 
+	/** The inline surface's `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#inline.renew();
+	}
+
 	/** Route `event` to the surface on top as if the terminal sent it (no interception). */
 	dispatch(event: InputEvent): void {
 		(this.#screen?.backend ?? this.#inline).dispatch(event);
@@ -216,10 +222,16 @@ export class NativeSurfaces {
 			}
 		}
 		if (!page) {
+			if (open) logger.debug("TSP: page closed; the inline surface takes input again", { sf: this.#inline.id });
 			this.#inline.requestFrame();
 			return;
 		}
 		if (this.#screen) return;
+		// A page the terminal never shows leaves the session frozen: say when one takes over.
+		logger.debug("TSP: page covers the inline surface; it takes no input until the page closes", {
+			sf: this.#inline.id,
+			role,
+		});
 		const backend = new NativeBackend({
 			...this.#shared(),
 			surface: this.#pageSurface,

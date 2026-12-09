@@ -24,19 +24,28 @@ import {
 	type UsageUnit,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { formatProviderName } from "../modes/view-model/chrome/format";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 import { resetAccountLockKey } from "../session/codex-auto-reset";
-import { checkCodexBalance, type ResetMarker, resetLockPath, withResetFence } from "../session/reset-fence";
+import {
+	checkCodexBalance,
+	logResetSpend,
+	type ResetMarker,
+	resetLockPath,
+	withResetFence,
+} from "../session/reset-fence";
 import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../session/usage-display";
 import { reportMatchesStatus } from "../session/claude-auto-reset";
 import {
@@ -59,6 +68,7 @@ import {
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
+	usageAuthRejectedHint,
 	collectUnreportedAccounts,
 	selectReportableAccounts,
 	type UsageAccountIdentity,
@@ -428,7 +438,7 @@ interface ProviderLimitTemplate {
  * One row per meter (label and window), not per limit id: Codex ids name a slot, and an
  * account without a 5-hour window reports its 7-day one as `primary`. Most providers put the
  * subscription plan in the tier (see {@link meterForLimit}), so the tier joins the key only for
- * meters a single report repeats per tier (e.g. Antigravity's `Usage (<tier>)` rows).
+ * meters a single report repeats per tier (e.g. per-tier `Usage (<tier>)` rows).
  */
 function meterKey(limit: UsageLimit): string {
 	return `${limit.label}|${limit.window?.id ?? limit.scope.windowId ?? ""}`;
@@ -596,22 +606,34 @@ function formatReloginDeadline(
 			: stated
 				? "refresh token expired"
 				: "grant is past Anthropic's ~30d lifetime";
-		return `  ${chalk.red(`⚠ ${label} — ${reason}; re-login now`)}`;
+		return `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${reason}; re-login now`)}`;
 	}
 	const reason = tokenBound
 		? "access token expires"
 		: stated
 			? "refresh token expires"
 			: "Anthropic expires OAuth grants ~30d after login";
-	return `  ${chalk.yellow(`⚠ ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
+	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
 }
 
 /**
  * Tombstones worth a row in `omp usage`: OAuth credentials torn down
- * automatically (refresh failure, upstream invalidation). Rows the user
- * replaced or deleted deliberately are lifecycle noise, not lost capacity.
+ * automatically (refresh failure, upstream invalidation) and not since
+ * restored. Rows the user replaced or deleted deliberately are lifecycle
+ * noise, not lost capacity.
+ *
+ * `activeAccounts` MUST be every active stored credential, not only the
+ * usage-reportable ones: a re-login restores a tombstone whether or not its
+ * provider has a usage endpoint (e.g. `mcp_oauth:*` servers).
  */
-function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[] = []): boolean {
+export function actionableDisables(
+	disabled: DisabledCredentialSummary[],
+	activeAccounts: UsageAccountIdentity[],
+): DisabledCredentialSummary[] {
+	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
+}
+
+function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
@@ -620,13 +642,21 @@ function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts:
 	const summaryEmail = summary.email?.toLowerCase();
 	const summaryAccountId = summary.accountId?.toLowerCase();
 	const summaryOrgId = summary.orgId?.toLowerCase();
+	// A managed MCP OAuth provider id names one server login, so an identity-less
+	// tombstone there is restored by any identity-less login of that provider.
+	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
+	// and a sibling is not a re-login.
+	const anonymousRestorable =
+		!summaryEmail && !summaryAccountId && !summaryOrgId && isManagedMCPOAuthCredentialId(summary.provider);
 
 	const matchesActive = activeAccounts.some(account => {
-		if (account.provider !== summary.provider) return false;
+		if (account.provider !== summary.provider || account.type !== "oauth") return false;
 
 		const accountEmail = account.email?.toLowerCase();
 		const accountAccountId = account.accountId?.toLowerCase();
 		const accountOrgId = account.orgId?.toLowerCase();
+
+		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
 
 		// If email or accountId match, it's the same identity
 		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
@@ -864,7 +894,8 @@ function formatResetExpiryBanner(
 /**
  * Render the full text breakdown: per provider, per account, every limit
  * with a bar, amounts, and reset times; unattributed credentials trail
- * each provider section as "no usage data" rows.
+ * each provider section as "no usage data" rows. `disabled` is rendered as
+ * given; filter it through {@link actionableDisables} first.
  */
 export function formatUsageBreakdown(
 	reports: UsageReport[],
@@ -892,7 +923,6 @@ export function formatUsageBreakdown(
 	}
 	const disabledByProvider = new Map<string, DisabledCredentialSummary[]>();
 	for (const summary of disabled) {
-		if (!isActionableDisable(summary, accounts)) continue;
 		const list = disabledByProvider.get(summary.provider) ?? [];
 		list.push(summary);
 		disabledByProvider.set(summary.provider, list);
@@ -960,7 +990,12 @@ export function formatUsageBreakdown(
 
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
-			lines.push(`  ${chalk.dim("○")} ${chalk.dim(`${label} — no usage data`)}`);
+			const rejected = usageAuthRejectedHint(account);
+			lines.push(
+				rejected
+					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}`
+					: `  ${chalk.dim("○")} ${chalk.dim(`${label} — no usage data`)}`,
+			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
 					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, accountOAuthIdentity(account), undefined, policyOptions)))}`,
@@ -1578,6 +1613,8 @@ async function runUsageResetCommand(
 		);
 		return;
 	}
+	// The record's code where it differs from the outcome the command reports.
+	let recorded: { code: "balance_spent" } | { code: "error"; error: string } | undefined;
 	// The fence a session's automatic spend takes: neither spends while the
 	// other's attempt is in flight or within a minute of it.
 	const result = await withResetFence<ResetCreditRedeemOutcome | ResetMarker>(
@@ -1591,7 +1628,11 @@ async function runUsageResetCommand(
 					signal: AbortSignal.timeout(10_000),
 				});
 				const balance = checkCodexBalance(live, target.credentialId, availableCount);
-				if (balance) return { ok: false, code: balance === "spent" ? "offer_changed" : balance, provider };
+				if (balance === "spent") {
+					recorded = { code: "balance_spent" };
+					return { ok: false, code: "offer_changed", provider };
+				}
+				if (balance) return { ok: false, code: balance, provider };
 			}
 			const { outcome } = await markedRedeem(async () => {
 				try {
@@ -1599,13 +1640,19 @@ async function runUsageResetCommand(
 					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.
+					recorded = { code: "error", error: String(error) };
 					return { ok: false, code: "network_error", provider, reason: errorMessage(error) };
 				}
 			});
 			return outcome;
 		},
-	);
+	).catch(error => {
+		// The marker write after a spend can fail too; the attempt still gets its record.
+		logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+		throw error;
+	});
 	if ("state" in result) {
+		logResetSpend({ trigger: "manual", target, code: "fenced", marker: result.state });
 		const ago = formatDuration(Date.now() - result.atMs);
 		failUsageReset(
 			result.state === "reset"
@@ -1614,6 +1661,14 @@ async function runUsageResetCommand(
 		);
 		return;
 	}
+	logResetSpend({
+		trigger: "manual",
+		target,
+		code: result.code,
+		creditId: result.creditId,
+		cleared: result.cleared,
+		...recorded,
+	});
 	const message = oneLine(describeRedeemOutcome({ ...result, reason: maskOptionalText(result.reason) }, label));
 	if (result.ok) {
 		process.stdout.write(`${message}\n`);
@@ -1770,7 +1825,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		// missing. Best-effort: a broker predating the endpoint yields [].
 		let disabled: DisabledCredentialSummary[] = [];
 		try {
-			disabled = await authStorage.credentials.listDisabled();
+			disabled = actionableDisables(await authStorage.credentials.listDisabled(), storedAccounts);
 		} catch {
 			// Usage output must not fail because tombstone listing did.
 		}
@@ -1811,7 +1866,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				const stats = computeProviderWindowStats(filteredReports.filter(peer => peer.provider === report.provider));
 				if (stats.length > 0) capacity[report.provider] = stats;
 			}
-			let disabledForJson = disabled.filter(summary => isActionableDisable(summary, accounts));
+			let disabledForJson = disabled;
 			if (redaction) {
 				disabledForJson = disabledForJson.map(summary => ({
 					...summary,

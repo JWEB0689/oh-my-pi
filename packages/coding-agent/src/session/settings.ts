@@ -38,7 +38,7 @@ import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMeta
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
-const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];
+const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -184,6 +184,26 @@ export const cfgPrewalkAutoTarget = register({
 	},
 });
 
+/** `escalate` judge budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
+export const cfgPrewalkEscalateTimeoutMs = register({
+	id: "prewalk.escalateTimeoutMs",
+	type: "number",
+	default: 1_000,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+			throw new Error("prewalk.escalateTimeoutMs must be a positive safe integer");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Prewalk",
+		label: "Escalate judge timeout",
+		description:
+			"Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second.",
+	},
+});
+
 /** `prewalk.autoTarget` value that hands an `escalate` task back to the model and effort it started on. */
 export const PREWALK_INITIAL_TARGET = "@initial";
 
@@ -319,6 +339,32 @@ export const cfgOmitThinking = register({
 	},
 });
 
+export const cfgThinkingProgressUpdates = register({
+	id: "thinkingProgressUpdates",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Progress updates instead of summaries",
+		description:
+			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
+export const cfgRelocateForeignReasoning = register({
+	id: "relocateForeignReasoning",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Carry Foreign Reasoning to Claude",
+		description:
+			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -367,7 +413,7 @@ export const cfgModelLoopGuardToolCallReminder = register({
 		group: "Thinking",
 		label: "Loop Guard Tool-Call Reminder",
 		description:
-			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, interrupt it and inject a reminder to issue a tool call (requires Loop Guard)",
+			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, cut the reasoning and continue with a reminder to issue a tool call (requires Loop Guard)",
 	},
 });
 
@@ -379,7 +425,7 @@ export const cfgModelToolCallLoopGuardEnabled = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Tool-Call Loop Guard",
-		description: "Detect consecutive identical tool calls across turns and inject a corrective steer",
+		description: "Detect repeated tool-call patterns across turns and inject a corrective steer",
 	},
 });
 
@@ -391,7 +437,7 @@ export const cfgModelToolCallLoopGuardThreshold = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Tool-Call Loop Threshold",
-		description: "Consecutive identical tool calls required before the corrective steer is injected",
+		description: "Consecutive repeated tool-call patterns required before the corrective steer is injected",
 	},
 });
 
@@ -477,7 +523,7 @@ export function validateSystemPromptTemplates(value: unknown): Record<string, st
 }
 
 /**
- * Per-model system prompt: model-selector substring (case-insensitive) → Handlebars template path. Config-file only.
+ * Per-model system prompt: model-selector substring (case-insensitive) → template path. Config-file only.
  * Templates should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md.
  */
 export const cfgSystemPromptTemplates = register({
@@ -503,19 +549,6 @@ export const cfgIncludeWorkspaceTree = register({
 		label: "Include Workspace Tree",
 		description:
 			"Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified.",
-	},
-});
-
-/** Whether the system prompt carries a critical rule making `edit` mandatory for file edits; off omits edit guidance. */
-export const cfgEncourageEdits = register({
-	id: "encourageEdits",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "model",
-		group: "Prompt",
-		label: "Encourage Edits",
-		description: "Require the edit tool for file edits and forbid sed/perl/python edits",
 	},
 });
 
@@ -1000,7 +1033,7 @@ export const cfgRetryFallbackChains = register({
 		group: "Retry & Fallback",
 		label: "Retry Fallback Chains",
 		description:
-			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google-antigravity/*":["google/*","google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google-antigravity/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
+			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google/*":["google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
 	},
 });
 
@@ -1056,6 +1089,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicCacheKeepalive = register({
+	id: "providers.anthropic.cacheKeepalive",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Cache Keepalive",
+		description:
+			"Keep a Claude subscription session's 1-hour prompt cache warm while you are active, renewing it every 30 seconds (Anthropic `cache-keepalive-2026-09-03` beta, when your account offers it). While renewed, the cache expires about 5 minutes after the last renewal instead of 1 hour after the last request.",
+	},
+});
+
 /**
  * Anthropic subscription slow mode (`off` | `auto`). Deliberately has no
  * `/settings` UI: `/slow on|off` on an Anthropic model is the only switch.
@@ -1102,33 +1148,21 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 	},
 });
 
-export const cfgProvidersAntigravityEndpoint = register({
-	id: "providers.antigravityEndpoint",
-	type: "enum",
-	values: ["auto", "production", "sandbox"] as const,
-	default: "auto",
+/**
+ * Whether OpenAI API web search may fetch live pages. Off sends
+ * `external_web_access: false`, so search reads only OpenAI's cached index;
+ * healthcare configurations then search only their clinical index.
+ */
+export const cfgProvidersOpenaiExternalWebAccess = register({
+	id: "providers.openaiExternalWebAccess",
+	type: "boolean",
+	default: true,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Antigravity Endpoint Mode",
-		description: "Endpoint routing strategy for google-antigravity providers (chat, search, image, discovery)",
-		options: [
-			{
-				value: "auto",
-				label: "Auto",
-				description: "Try production endpoint, fail over to sandbox on 5xx/429",
-			},
-			{
-				value: "production",
-				label: "Production Only",
-				description: "Force production endpoint only",
-			},
-			{
-				value: "sandbox",
-				label: "Sandbox Only",
-				description: "Force sandbox endpoint only",
-			},
-		],
+		label: "OpenAI Live Web Search",
+		description:
+			"Let OpenAI API web search fetch live pages. Off, it searches only OpenAI's cached index; healthcare models search only their clinical index.",
 	},
 });
 
@@ -1644,6 +1678,19 @@ export const cfgCodexResetsSalvageHorizonHours = register({
 	},
 });
 
+export const cfgCodexResetsExpirySalvage = register({
+	id: "codexResets.expirySalvage",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Codex Reset Expiry Salvage",
+		description:
+			"Spend saved Codex resets that are about to expire, even when no chat window is exhausted (a full reset forfeits any remaining weekly headroom and restarts the window). Off: auto-redeem only restores an exhausted, blocked account, and expiring credits are left to lapse, including the 5-minute last chance.",
+	},
+});
+
 /** Codex saved-reset auto-redeem policy (`codexResets.*`). */
 export const cfgCodexResets = combine({
 	autoRedeem5h: cfgCodexResetsAutoRedeem5h,
@@ -1651,6 +1698,7 @@ export const cfgCodexResets = combine({
 	minBlockedMinutes: cfgCodexResetsMinBlockedMinutes,
 	keepCredits: cfgCodexResetsKeepCredits,
 	salvageHorizonHours: cfgCodexResetsSalvageHorizonHours,
+	expirySalvage: cfgCodexResetsExpirySalvage,
 });
 
 /** Whether automatic reset redemption asks first, spends, or remains disabled. */

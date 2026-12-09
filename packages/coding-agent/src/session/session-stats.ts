@@ -4,6 +4,7 @@ import {
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
 	type SessionMessageEntry,
+	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
@@ -49,7 +50,6 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
-	sessionId(): string;
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -197,6 +197,7 @@ export class SessionStatsTracker {
 		let committedCreditCost = 0;
 		let committedAcuCost = 0;
 		let hasCredits = false;
+		let tokensMissingCalls = 0;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
 		const addUsage = (usage: Usage): void => {
@@ -208,6 +209,7 @@ export class SessionStatsTracker {
 			totalTokens += usage.totalTokens;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
+			if (usage.tokensMissing) tokensMissingCalls++;
 			const credits = usage.credits;
 			if (credits !== undefined) {
 				hasCredits = true;
@@ -248,7 +250,7 @@ export class SessionStatsTracker {
 		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
-			sessionId: this.#host.sessionId(),
+			sessionId: this.#host.sessionManager.getSessionId(),
 			userMessages,
 			assistantMessages,
 			toolCalls,
@@ -264,6 +266,7 @@ export class SessionStatsTracker {
 			},
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
+			...(tokensMissingCalls > 0 ? { tokensMissingCalls } : undefined),
 			...(hasCredits
 				? {
 						credits: {
@@ -327,7 +330,7 @@ export class SessionStatsTracker {
 				correctedPromptTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
 				current,
-				anchorIndex + 1,
+				usageTailStart(activeMessages, anchorIndex),
 				activeMessages,
 				pendingTokens,
 				tokenizer,
@@ -352,7 +355,7 @@ export class SessionStatsTracker {
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
 					current,
-					liveAnchor.index + 1,
+					usageTailStart(activeMessages, liveAnchor.index),
 					activeMessages,
 					pendingTokens,
 					tokenizer,

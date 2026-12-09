@@ -37,12 +37,15 @@ import {
 	useContext,
 } from "@oh-my-pi/pi-tui";
 import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 /** A block in the transcript. */
 export interface TranscriptBlock extends ViewEntry {
+	/** A real user prompt for transcript navigation, not a synthetic message. */
+	readonly prompt?: true;
 	/** Whether the block currently draws as compact rows (reactive). */
 	readonly compact: Accessor<boolean>;
 	/** The block draws its own blank row below it: no separator follows it. */
@@ -56,8 +59,19 @@ export interface TranscriptBlock extends ViewEntry {
 	readonly native: Accessor<readonly UiNode[]>;
 }
 
+/**
+ * Whether `node` draws something: a layout `col`/`row` only through a child that does. Selectors
+ * over transcript turns (`/rewind`) step over a turn whose blocks draw nothing, such as the empty
+ * reply a user interrupt leaves.
+ */
+export function showsAnything(node: UiNode): boolean {
+	if (node.kind !== "col" && node.kind !== "row") return true;
+	return node.children().some(showsAnything);
+}
+
 /** Options of {@link Transcript.append}. */
 export interface BlockOptions {
+	readonly prompt?: boolean;
 	/** Pack against compact neighbours (may change over time). */
 	readonly compact?: Accessor<boolean>;
 	/**
@@ -81,10 +95,14 @@ export interface BlockOptions {
 export interface TranscriptHost {
 	/** Whether `node` has rows in terminal scrollback. */
 	retired(node: UiNode): boolean;
+	/** Whether the terminal acknowledged rows of `node`'s own content in scrollback, not only its separator. */
+	contentInHistory(node: UiNode): boolean;
 	/** Rebuild terminal scrollback from the current main region. */
-	replayHistory(): void;
+	replayHistory(options?: ReplayOptions): void;
 	/** Describe again the settled block holding `node` (Tern dropped its description). */
 	redescribe(node: UiNode): void;
+	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
+	renew(): void;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -138,8 +156,11 @@ export class Transcript {
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
-	/** An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row). */
-	onAction: ((act: string) => void) | undefined;
+	/**
+	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
+	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
+	 */
+	onAction: ((act: string, value: string | undefined) => void) | undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
@@ -167,9 +188,10 @@ export class Transcript {
 	/**
 	 * Show the staged blocks in place of the shown ones, which are disposed (`preserve`: kept,
 	 * after the staged ones). Head blocks ({@link BlockOptions.head}) stay above the staged ones.
-	 * Scrollback is rebuilt when `history` asks or a removed block had rows there.
+	 * Scrollback is rebuilt when `history` asks or a removed block had rows there. `renew`: the
+	 * staged blocks are another chat (another agent's), which Tern shows from its end.
 	 */
-	commit(options?: { preserve?: boolean; history?: boolean }): void {
+	commit(options?: { preserve?: boolean; history?: boolean; renew?: boolean }): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
 		const shown = this.#shown.take();
@@ -180,6 +202,7 @@ export class Transcript {
 		const retired = !options?.preserve && previous.some(block => this.#host?.retired(block.node) ?? false);
 		this.#shown.push(...head, ...built, ...(options?.preserve ? previous : []));
 		if (!options?.preserve) for (const block of previous) block.dispose();
+		if (options?.renew) this.#host?.renew();
 		if (options?.history || retired) this.#host?.replayHistory();
 	}
 
@@ -225,7 +248,7 @@ export class Transcript {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#blocks.retain(block => keep.has(block));
-		if (retired) this.#host?.replayHistory();
+		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -262,6 +285,11 @@ export class Transcript {
 	/** Whether `block` has rows in terminal scrollback. */
 	retired(block: TranscriptBlock): boolean {
 		return this.#host?.retired(block.node) ?? false;
+	}
+
+	/** Whether the terminal acknowledged rows of `block`'s own content in scrollback, not only its separator. */
+	contentInHistory(block: TranscriptBlock): boolean {
+		return this.#host?.contentInHistory(block.node) ?? false;
 	}
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
@@ -361,7 +389,7 @@ export class Transcript {
 	#fallback(node: UiNode): void {
 		const handlers = node.handlers as UiHandlers;
 		handlers.onSelect ??= item => this.onSelect?.(item);
-		handlers.onAction ??= act => this.onAction?.(act);
+		handlers.onAction ??= (act, event) => this.onAction?.(act, event.value);
 	}
 
 	#compact(node: UiNode): boolean {
@@ -400,6 +428,7 @@ export class Transcript {
 			compact: options?.compact ?? NOT_COMPACT,
 			spacedBelow: options?.spacedBelow === true,
 			head: options?.head === true,
+			...(options?.prompt ? { prompt: true } : {}),
 			native: () => {
 				const nodes = native();
 				for (const node of nodes) this.#fallback(node);

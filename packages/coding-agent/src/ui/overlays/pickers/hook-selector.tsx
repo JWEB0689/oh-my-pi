@@ -35,7 +35,7 @@ import { fuzzyFilter } from "../../../utils/fuzzy";
 import { plainInlineMarkdown } from "../../styles/pickers/common";
 import "../../styles/pickers/hook";
 import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
-import { editLine, type LineState } from "../settings/line-edit";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
@@ -59,6 +59,8 @@ export interface HookSelectorProps {
 	readonly outline?: boolean;
 	/** Visible option rows (at least 3; default 12). */
 	readonly maxVisible?: number;
+	/** Type-to-search; by default it opens once the options and their descriptions outgrow the visible rows. */
+	readonly searchable?: boolean;
 	onLeft?(): void;
 	onRight?(): void;
 	/** Ctrl+G: edit the answer in the external editor. */
@@ -122,7 +124,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	const slider = props.slider && props.slider.segments.length > 0 ? props.slider : undefined;
 	const sliderIndex = signal(slider ? Math.max(0, Math.min(slider.index, slider.segments.length - 1)) : 0);
 	// Search opens once every option with its description no longer fits the visible rows.
-	const searchable = options.reduce((rows, option) => rows + (option.description ? 2 : 1), 0) > maxVisible;
+	const searchable =
+		props.searchable ?? options.reduce((rows, option) => rows + (option.description ? 2 : 1), 0) > maxVisible;
 
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const visible = computed<readonly number[]>(() => {
@@ -251,13 +254,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			return true;
 		}
 		if (!searchable || SEARCH_EXCLUDED_KEYS[key.id]) return true;
-		const line = search();
-		if (line.text.length === 0) {
-			// An empty search lets Backspace and a leading space through.
-			if (key.id === "backspace") return true;
-			if (key.text !== undefined && key.text.trim().length === 0) return true;
-		}
-		const next = editLine(line, key);
+		const next = editSearchLine(search(), key);
 		if (next) setQuery(next);
 		return true;
 	};

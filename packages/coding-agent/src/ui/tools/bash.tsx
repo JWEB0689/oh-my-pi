@@ -13,7 +13,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
-import { formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -46,6 +46,10 @@ export interface BashDetails {
 	readonly cwd?: string;
 	readonly cdSeparator?: ";";
 	readonly toolCommands?: readonly ToolCommandDispatch[];
+	/** What the run did through the shell's filesystem. */
+	readonly access?: BashAccess;
+	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
+	readonly changes?: readonly ToolCommandDispatch[];
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -66,6 +70,8 @@ export interface BashRenderContext {
 	readonly timeout?: number;
 	/** Host lookup of mounted tools behind the run's tool commands. */
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
+	/** True when the card is sealed or settled historical replay; false when parked live. */
+	readonly frozen?: boolean;
 }
 
 /** Characters that make a command line more than one simple command (outside single quotes). */
@@ -258,9 +264,12 @@ function runState(
 	isError: boolean,
 	isPartial: boolean,
 	cancelled: boolean,
+	frozen: boolean,
 ): RunState {
 	if (cancelled) return "cancelled";
-	if (details?.async?.state === "running") return "background";
+	if (details?.async?.state === "running" && (!frozen || (!isError && details.exitCode === undefined))) {
+		return "background";
+	}
 	if (isPartial) return "running";
 	if (details?.timedOut === true) return "timed-out";
 	if (isError || (details?.exitCode !== undefined && details.exitCode !== 0)) return "failed";
@@ -303,6 +312,7 @@ function footerStats(
 	isError: boolean,
 ): BashStat[] {
 	const stats: BashStat[] = [];
+	if (details?.access) stats.push({ text: details.access });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
 	const service = details?.service;
 	if (service) {
@@ -347,9 +357,9 @@ function footerStats(
 }
 
 /** The run box's quiet foot facts. */
-function footFacts(details: BashDetails | undefined, artifactId: string | undefined): string[] {
+function footFacts(details: BashDetails | undefined, artifactId: string | undefined, live: boolean): string[] {
 	const facts: string[] = [];
-	if (details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
+	if (live && details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
 	const service = details?.service;
 	if (service) {
 		facts.push(`Service ${service.name}`, service.state);
@@ -378,9 +388,20 @@ function shellHead(
 	};
 }
 
+/** Where a bash run ran: the directory the executor hoisted a leading `cd` into, and how that `cd` was joined. */
+export interface ShellRanIn {
+	readonly cwd?: string;
+	readonly cdSeparator?: ";";
+}
+
 /** The shell engine's presentation the transcript threads in (`bash` with shell visualization). */
 interface ShellContext {
 	readonly shellPresentation?: ShellVizPresentation;
+	/**
+	 * Set when the presentation is of the run's trace (the script after any hoisted leading `cd`, not the
+	 * raw command): where it ran, held across a later result without details (an abort).
+	 */
+	readonly shellRanIn?: ShellRanIn;
 	readonly shellReplayEpoch?: number;
 	readonly shellStep?: { readonly focus: readonly string[] };
 	/** Takes the `shell` node's events (its view toggle and menu: layers, split, inspect). */
@@ -473,7 +494,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const details = result.details;
 			const context = state.renderContext as BashRenderContext | undefined;
 			const isError = result.isError === true;
-			const isPartial = state.isPartial;
+			const live = state.isPartial && !state.cancelled;
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
 			const output = stripped.text.trimEnd();
@@ -483,8 +504,15 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
-			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
-			const elapsedMs = isPartial
+			// The traced script is the command after the executor hoisted any leading `cd`,
+			// so its directory comes from where the run ran; untraced, the raw command still carries it.
+			const ranIn = shell?.shellRanIn;
+			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
+			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
+			const frozen =
+				state.cancelled === true || context?.frozen === true || (context?.frozen !== false && !state.isPartial);
+			const runStateValue = runState(details, isError, live, state.cancelled === true, frozen);
+			const elapsedMs = live
 				? state.elapsedMs
 				: runStateValue === "background"
 					? undefined
@@ -494,7 +522,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
 			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
 			const commandNodes = dispatches.map((dispatch, index) => {
-				const running = isPartial && index === dispatches.length - 1;
+				const running = live && index === dispatches.length - 1;
 				const nested: ToolViewState = {
 					expanded,
 					isPartial: running,
@@ -517,7 +545,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 							context={shell!}
 							presentation={presentation}
 							liveOrigin={state.executionStarted}
-							cwd={displayWorkdir(config.cwd?.(args))}
+							cwd={displayWorkdir(scriptCwd)}
 						/>
 					) : (
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
@@ -530,7 +558,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						state={runStateValue}
 						exitCode={details?.exitCode}
 						elapsedMs={elapsedMs}
-						facts={footFacts(details, stripped.artifactId)}
+						facts={footFacts(details, stripped.artifactId, live)}
 						meta={meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined}
 					/>
 				</RunBox>
@@ -540,20 +568,29 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
 			).join(". ");
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
+				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !live),
 				body,
+				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
 				preview: "children",
 				inline: true,
 				term: {
 					look: "bash",
-					prefix: cmd.prefix,
+					prefix,
 					header: config.header,
 					...(callIntent(args) ? { intent: callIntent(args) } : {}),
 					result: true,
-					outcome: isPartial ? "running" : isError ? (timedOut ? "warning" : "error") : "success",
+					outcome: live
+						? "running"
+						: state.cancelled
+							? "warning"
+							: isError
+								? timedOut
+									? "warning"
+									: "error"
+								: "success",
 					stats: footerStats(details, context?.timeout, stripped.artifactId, isError),
-					liveClock: isPartial && details?.wallTimeMs === undefined,
+					liveClock: live && details?.wallTimeMs === undefined,
 					...(warning ? { warning } : {}),
 					previewLines,
 					...(sole ? { sole } : {}),
@@ -566,7 +603,6 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 /** Shell args of the `bash` tool. */
 export interface BashArgs {
 	readonly command?: string;
-	readonly cwd?: string;
 	readonly env?: Record<string, unknown>;
 	readonly timeout?: number;
 	readonly name?: string;
@@ -575,7 +611,6 @@ export interface BashArgs {
 export const bashPresenter = shellPresenter<BashArgs>({
 	title: args => (args?.name ? `Bash · ${String(args.name)}` : "Bash"),
 	command: args => args?.command,
-	cwd: args => args?.cwd,
 	env: args => args?.env,
 	header: false,
 });

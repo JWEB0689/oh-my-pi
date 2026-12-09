@@ -22,7 +22,8 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
+import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
@@ -38,6 +39,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -50,7 +52,7 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -64,6 +66,8 @@ export interface AgentSessionManagerHandle {
 	getArtifactsDir(): string | null;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
+	/** Spend the session held when it was forked; its counters start from zero above it. */
+	getForkBaseline(): SessionSpend | undefined;
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */
@@ -193,8 +197,15 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
+	/** How many times the active branch's context was compacted. */
+	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
+	/**
+	 * history.db holding the session's idle recap journal; undefined: the process agent dir's. Absent on a
+	 * session homed on a subagent worker, which the task executor creates under the process agent dir.
+	 */
+	getRecapJournalPath?(): string | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
 	/** Flush pending writes to disk. */
@@ -203,6 +214,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
 	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
+	/** Journal alternatives for the turn at `leafId`, returning local history IDs in rank order. */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined;
+	/** Journal that the user inserted the alternative identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void;
 	/** Store a blob in the session's blob store. */
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */
@@ -285,7 +300,9 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Stable session id. */
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
-	readonly tokenRate: TokenRateMeter;
+	readonly tokenRate: TokenRateReading;
+	/** The main loop's request in flight; undefined for a session homed on another thread (no trace crosses threads). */
+	readonly requests: RequestMonitor | undefined;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */
@@ -300,10 +317,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isCompacting: boolean;
 	/** Speculative compaction state. */
 	readonly compactionSpeculation: "idle" | "running" | "armed";
+	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
+	subscribeSpeculationState?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	readonly isRetryRequestInFlight: boolean;
 	/** Current retry attempt (0 when not retrying). */
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */
@@ -382,7 +403,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether a built-in tool with this name is registered. */
 	hasBuiltInTool(name: string): boolean;
 	/** Queued steering and follow-up messages. */
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number };
+	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */

@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
 	DeleteArgs,
@@ -36,6 +37,7 @@ import type {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ApiKey } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
@@ -49,7 +51,7 @@ import type { DevinOptions } from "./providers/devin";
 import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
-import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
+import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
@@ -83,8 +85,8 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
-	"google-gemini-cli": GoogleGeminiCliOptions;
 	"google-vertex": GoogleVertexOptions;
+	"google-interactions": GoogleInteractionsOptions;
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
@@ -459,6 +461,26 @@ export interface ProviderSessionState {
 	releaseSession?(sessionId: string): void;
 }
 
+/**
+ * A request attempt a provider retried on its own: the failure that ended it and
+ * the wait before the next. Reported through {@link StreamOptions.onProviderRetry}
+ * and kept on the reply as {@link AssistantMessage.providerRetries}.
+ */
+export interface ProviderRetry {
+	/** Epoch ms the wait began. */
+	at: number;
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Attempts the provider makes before surfacing the failure; undefined when it does not bound them. */
+	maxAttempts?: number;
+	/** HTTP status of the failed attempt, when it got a response. */
+	status?: number;
+	/** First line of the failure (at most 200 characters), when it has one. */
+	reason?: string;
+	/** Wait before the next attempt (ms). */
+	delayMs: number;
+}
+
 export interface ProviderResponseMetadata {
 	status: number;
 	headers: Record<string, string>;
@@ -517,8 +539,13 @@ export interface OpenAIPromptCacheOptions {
 	 * `cacheRetention` resolves to `long`, otherwise `30m`.
 	 */
 	ttl?: "30m" | "12h";
-	/** By default, mark one existing block from stable history; `none` suppresses that marker. */
-	breakpoint?: "latest-stable-message" | "none";
+	/**
+	 * Explicit-mode marker placement. `message-boundaries` (default) marks the end
+	 * of the leading instructions, each user message, and each run of tool
+	 * outputs, so every request reads the prefix the previous one wrote; `none`
+	 * places no markers, leaving caching to markers the payload already carries.
+	 */
+	breakpoint?: "message-boundaries" | "none";
 }
 export type OpenAIResponseInclude =
 	| "file_search_call.results"
@@ -529,6 +556,9 @@ export type OpenAIResponseInclude =
 	| "code_interpreter_call.outputs"
 	| "reasoning.encrypted_content"
 	| "message.output_text.logprobs";
+
+/** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
+export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 export interface StreamOptions {
 	temperature?: number;
@@ -572,6 +602,13 @@ export interface StreamOptions {
 	 * request. Anthropic Messages only; other providers ignore it.
 	 */
 	omitDemotedReasoning?: boolean;
+	/**
+	 * On models whose classifier refuses quoted reasoning (Claude), move the
+	 * structured items of other models' reasoning (code blocks, technical notes)
+	 * into the following tool result instead of leaving that reasoning out.
+	 * {@link omitDemotedReasoning} wins.
+	 */
+	relocateDemotedReasoning?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -617,6 +654,14 @@ export interface StreamOptions {
 	loopGuard?: {
 		enabled?: boolean;
 		checkAssistantContent?: boolean;
+		/** Keep exact-cycle protection but skip semantic repetition heuristics. */
+		exactOnly?: boolean;
+		/**
+		 * Cut Gemini reasoning that narrates `GEMINI_HEADER_RUNAWAY_THRESHOLD`
+		 * titled thoughts without a tool call, and continue with a reminder to
+		 * act. Unset: on.
+		 */
+		toolCallReminder?: boolean;
 	};
 	/**
 	 * Advisory token budget for a full agentic loop. Anthropic encodes this as
@@ -687,6 +732,13 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Plan OpenAI `configuration_update` effort against a copy of this
+	 * session's controls: the request replays the conversation's recorded
+	 * updates, so it shares the turn's cached prefix, and its own effort never
+	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
+	 */
+	forkEffortControls?: boolean;
 	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message
@@ -773,6 +825,20 @@ export interface StreamOptions {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Optional observer of retries a provider makes on its own: called as it starts
+	 * waiting to resend a request whose attempt failed (overload, rate limit,
+	 * transport error). Covers provider retry loops and `fetchWithRetry`'s HTTP
+	 * retries. Diagnostic only: providers ignore observer failures.
+	 */
+	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Aborting this signal ends the request the way the stream idle watchdog does:
+	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
+	 * not a caller abort, so a host's automatic retry resends it. Honored by every
+	 * built-in provider (the shared stream forwarder in `register-builtins`).
+	 */
+	stallSignal?: AbortSignal;
+	/**
 	 * Optional cap on Codex SSE pre-response attempts, including the initial
 	 * request. WebSocket retries and outer agent retries have separate budgets.
 	 * Finite values below `1` and non-finite values are clamped to one request;
@@ -783,6 +849,13 @@ export interface StreamOptions {
 	 * Optional retry delay hook for tests and transports that need custom scheduling.
 	 */
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/**
+	 * Receives each attempt a replay-safe retry discards (an empty completion, a
+	 * transient provider error) before the replacement request is sent. The
+	 * provider may have billed it; the delivered result never carries its usage.
+	 * Attempts with no tokens and no billing frame (a bare 429 or 5xx) are not reported.
+	 */
+	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
 	/**
 	 * Accept a normal provider stop with no visible text or tool call as a
 	 * successful completion. Passive callers and zero-output cache refreshes use
@@ -818,6 +891,14 @@ export interface StreamOptions {
 	 * observes limit headers, and decides capacity waits.
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
+	/**
+	 * Keep an Anthropic subscription session's 1-hour prompt cache warm with
+	 * `cache_touch` renewals while the session is active (beta
+	 * `cache-keepalive-2026-09-03`; first-party OAuth agent-loop requests with a
+	 * `sessionId`). While a record is live the cache lapses about five minutes
+	 * after the last touch rather than an hour after the last request.
+	 */
+	anthropicCacheKeepalive?: boolean;
 	/**
 	 * Prompt-cache pre-warm (Anthropic Messages only). The provider builds the
 	 * request exactly as it would otherwise (same `onPayload` hooks, auth, and
@@ -884,6 +965,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/**
+	 * Show the progress updates a model writes between tool calls instead of
+	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
+	 * "updates"`); reasoning comes back empty. Elsewhere summaries are unchanged.
+	 * {@link hideThinkingSummary} wins.
+	 */
+	thinkingProgressUpdates?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -942,8 +1030,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * providers ignore it. Callers own the cache lifecycle and compatibility.
 	 */
 	cachedContent?: string;
-	/** Antigravity endpoint routing mode: "auto" (default with failover), "production", "sandbox". */
-	antigravityEndpointMode?: "auto" | "production" | "sandbox";
 	/**
 	 * Anthropic `server-side-fallback-2026-06-01` fallback chain (top-level
 	 * `fallbacks` request field). Opt-in ONLY — leaving this undefined is
@@ -1003,6 +1089,13 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * How long the model spent on this block (ms), from its `thinking_start` to its
+	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
+	 * transcript replayed from history still reads the time. Unset for a block cut off
+	 * before it ended, or recorded before it was measured. Never sent to a provider.
+	 */
+	duration?: number;
 }
 
 export interface RedactedThinkingContent {
@@ -1331,12 +1424,16 @@ export interface ProviderInputTransformation {
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
+	/** Structured prompt; projected to provider content only at the request boundary. */
+	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
 	parentIrc?: { from: string; body: string };
 	/** True if the message was injected by the system (e.g., auto-continue). */
 	synthetic?: boolean;
 	/** True when injected mid-turn as a steer; consumed by the agent's pre-LLM transform to wrap it for emphasis. Never rendered. */
 	steering?: boolean;
+	/** The user wrote this input during a live voice call; it does not return the answer to the screen. */
+	duringLiveCall?: true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
@@ -1477,6 +1574,12 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
+	 * True when the failure is a usage limit the provider stated for `model` alone
+	 * (a per-model quota pool): credential bookkeeping blocks only that model and
+	 * the credential's other models keep serving. Set from `AIError.markModelScopedLimit`.
+	 */
+	errorModelScoped?: boolean;
+	/**
 	 * True when the agent loop ended the turn with this error itself (for example, after the model
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */
@@ -1507,6 +1610,14 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
 	completedAt?: number;
+	/** Retries the provider made on its own before this response, oldest first; stamped by the session at message_end. */
+	providerRetries?: ProviderRetry[];
+	/**
+	 * Longest silence of the stream (ms): the widest gap between data frames after the
+	 * first, or from the last one to the end. Stamped by the session at message_end,
+	 * only when it reached the session's notice threshold.
+	 */
+	longestSilenceMs?: number;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {
@@ -1528,10 +1639,27 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * Never set together with isError.
 	 */
 	useless?: boolean;
+	/**
+	 * Tool-declared: the call was a poll with nothing to wait for. The loop guard
+	 * counts it like any other call, even when its tool is exempt. Never set
+	 * together with isError.
+	 */
+	noop?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
 export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+
+/** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
+export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
+		if (!Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block.type === "image") yield block;
+		}
+	}
+}
 
 export type CursorExecHandlerResult<T> = { result: T; toolResult?: ToolResultMessage } | T | ToolResultMessage;
 
@@ -1681,6 +1809,8 @@ export interface CursorExecFrameContext {
 	 * the write reports as `edit` with the diff it made.
 	 */
 	editMaterialization?: boolean;
+	/** Caller's cancellation signal for the streaming Cursor turn. */
+	signal?: AbortSignal;
 }
 
 export interface CursorExecHandlers {
@@ -1688,7 +1818,7 @@ export interface CursorExecHandlers {
 	ls?: (args: LsArgs) => Promise<CursorExecHandlerResult<LsResult>>;
 	grep?: (args: GrepArgs) => Promise<CursorExecHandlerResult<GrepResult>>;
 	write?: (args: WriteArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<WriteResult>>;
-	delete?: (args: DeleteArgs) => Promise<CursorExecHandlerResult<DeleteResult>>;
+	delete?: (args: DeleteArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<DeleteResult>>;
 	shell?: (args: ShellArgs) => Promise<CursorExecHandlerResult<ShellResult>>;
 	shellStream?: (
 		args: ShellArgs,
@@ -1711,15 +1841,14 @@ export interface CursorExecHandlers {
 	 */
 	mcpApprovalPreflight?: (call: CursorMcpCall) => Promise<boolean>;
 	/**
-	 * How a locally executed MCP call is ordered against the run's other exec
-	 * frames: `"exclusive"` waits for every unfinished earlier frame and holds
-	 * later frames until it finishes, mirroring the agent loop's scheduling of
-	 * the same tool. Resolve it from the tool the call will actually run — the
-	 * frame's name may be an alias the host rewrites onto another tool.
-	 * Without it every MCP call is `"shared"`. Approval probes execute
-	 * nothing, so they are never classified.
+	 * What a locally executed MCP call does, ordering it against the run's
+	 * other exec frames by {@link effectWaitsFor}. Resolve it from the tool the
+	 * call will actually run — the frame's name may be an alias the host
+	 * rewrites onto another tool. `undefined` means the call runs nothing.
+	 * Without it every MCP call is `"exec"`; a throwing handler is `"write"`.
+	 * Approval probes execute nothing, so they are never classified.
 	 */
-	mcpConcurrency?: (call: CursorMcpCall) => "shared" | "exclusive";
+	mcpEffect?: (call: CursorMcpCall) => ToolEffect | undefined;
 	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51). They are a
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not
@@ -1742,15 +1871,18 @@ export interface CursorExecHandlers {
 	 * Read one resource. `null` means the server or uri is genuinely unknown,
 	 * which the provider answers as `not_found`; throwing surfaces as `error`.
 	 */
-	readMcpResource?: (args: {
-		server: string;
-		uri: string;
-		/**
-		 * When set, write the resource here (workspace-relative) and return
-		 * `downloadPath` instead of content.
-		 */
-		downloadPath?: string;
-	}) => Promise<CursorMcpResourceContent | null>;
+	readMcpResource?: (
+		args: {
+			server: string;
+			uri: string;
+			/**
+			 * When set, write the resource here (workspace-relative) and return
+			 * `downloadPath` instead of content.
+			 */
+			downloadPath?: string;
+		},
+		frame?: CursorExecFrameContext,
+	) => Promise<CursorMcpResourceContent | null>;
 	/** Mirror Cursor's server-owned todo list into local session state. */
 	todoSync?: CursorTodoSyncHandler;
 	/**

@@ -178,6 +178,7 @@ function toJobWires(jobs: readonly AsyncJob[]): AsyncJobWire[] {
 function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: JobFeedMirror | undefined) {
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
+		slug: options?.slug,
 		ownerId: options?.ownerId,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
@@ -191,19 +192,22 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 }
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
-const cleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
+let cleanups: PeerCleanups | undefined;
 
-function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
+function serveManager(
+	threadId: ThreadId,
+	subscriptions: PeerCleanups,
+): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
 		onJobSettled: (manager, listener) =>
-			cleanups.track(
+			subscriptions.track(
 				threadId,
 				manager.onJobSettled(() => ignoreSettle(listener())),
 			),
 		onJobsChanged: (manager, listener, ids) =>
-			cleanups.track(
+			subscriptions.track(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
@@ -247,12 +251,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
+		transferJobs: (manager, jobIds, ownerId) => manager.transferJobs(jobIds, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
 		registerDeliverySink: (manager, ownerId, sink) =>
-			cleanups.track(
+			subscriptions.track(
 				threadId,
 				manager.registerDeliverySink(ownerId, (jobId, text, job) =>
 					sink(jobId, text, job ? toJobWire(job) : undefined),
@@ -290,7 +295,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		widgetSubscribe: (manager, listener) => {
 			const widgets = manager.widgets;
 			if (!widgets) return () => {};
-			return cleanups.track(
+			return subscriptions.track(
 				threadId,
 				widgets.subscribe(() => ignoreSettle(listener())),
 			);
@@ -303,7 +308,7 @@ function installMain(peer: WorkerPeer): void {
 	peer.link.exportClass<AsyncJobManager, AsyncJobManagerProtocol>(
 		ASYNC_JOB_MANAGER_KIND,
 		(value): value is AsyncJobManager => value instanceof AsyncJobManager,
-		serveManager(peer.threadId),
+		serveManager(peer.threadId, (cleanups ??= new PeerCleanups(ASYNC_JOB_MANAGER_KIND))),
 	);
 }
 
@@ -314,7 +319,7 @@ function installMain(peer: WorkerPeer): void {
 export const asyncJobsThreadService: ThreadService = {
 	name: ASYNC_JOB_MANAGER_KIND,
 	installMain,
-	onWorkerExit: peer => cleanups.release(peer.threadId),
+	onWorkerExit: peer => cleanups?.release(peer.threadId),
 	installWorker(link) {
 		link.importClass<RemoteAsyncJobManager, AsyncJobManagerProtocol>(
 			ASYNC_JOB_MANAGER_KIND,
